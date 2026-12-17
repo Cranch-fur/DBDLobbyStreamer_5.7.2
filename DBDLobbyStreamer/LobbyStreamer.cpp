@@ -18,9 +18,25 @@ bool LobbyStreamer::ReadCommandLineArguments()
 		std::vector<std::wstring> split = Utilities::String::Split(arg, L'=', false);
 		if (split.size() >= 2 && split[1].empty() == false)
 		{
-			streamingLobbyLevelName = split[1];
-			wprintf(L"[DBDLobbyStreamer] streamingLobbyLevelName = \"%ls\"\n", streamingLobbyLevelName.c_str());
-			return true;
+			std::vector<std::wstring> levelNames = Utilities::String::Split(split[1], L',', true);
+			if (levelNames.empty() == false)
+			{
+				streamingLobbyLevelNames.clear();
+				streamingLevelStates.clear();
+
+				for (std::wstring& levelName : levelNames)
+				{
+					if (std::find(streamingLobbyLevelNames.begin(), streamingLobbyLevelNames.end(), levelName) != streamingLobbyLevelNames.end())
+						continue;
+
+					streamingLobbyLevelNames.push_back(levelName);
+					streamingLevelStates.emplace_back();
+					wprintf(L"[DBDLobbyStreamer] streamingLobbyLevelName = \"%ls\"\n", levelName.c_str());
+				}
+
+				if (streamingLobbyLevelNames.empty() == false)
+					return true;
+			}
 		}
 
 		printf("[DBDLobbyStreamer] Invalid -StreamingLobby= command line argument value\n");
@@ -36,77 +52,111 @@ void LobbyStreamer::StreamLobby()
 	if (world == nullptr)
 		return;
 
-	/* Outside the lobby the level is forgotten, so a new lobby level at the same address is streamed again. */
+	/* Outside the lobby the levels are forgotten, so a new lobby level at the same address is streamed again. */
 	if (Utilities::Game::IsInMenuOrLobby(world) == false)
 	{
-		processedPersistentLevel = nullptr;
-		attemptedPersistentLevel = nullptr;
+		currentWorld = nullptr;
+		currentPersistentLevel = nullptr;
 		return;
 	}
 
-	if (world->PersistentLevel == processedPersistentLevel)
+	if (world->PersistentLevel == nullptr)
 		return;
 
-	if (hasStreamingLobbyLevelFName == false)
-	{
-		streamingLobbyLevelFName = SDK::UKismetStringLibrary::Conv_StringToName(SDK::FString(streamingLobbyLevelName.c_str()));
-		hasStreamingLobbyLevelFName = true;
-	}
+	if (streamingLevelStates.size() != streamingLobbyLevelNames.size())
+		return;
 
-	/* Logged once per lobby, the streaming level can take a few updates to appear. */
-	if (world->PersistentLevel != attemptedPersistentLevel)
+	/* Logged once per lobby, the streaming levels can take a few updates to appear. */
+	if (world != currentWorld || world->PersistentLevel != currentPersistentLevel)
 	{
 		printf("[DBDLobbyStreamer] Attempting GetStreamingLevel()\n");
-		attemptedPersistentLevel = world->PersistentLevel;
+		currentWorld = world;
+		currentPersistentLevel = world->PersistentLevel;
 		firstAttemptTick = GetTickCount64();
-		hasRequestedLevelLoaded = false;
-		hasRequestedLevelVisible = false;
-		hasLoggedStreamingLevelMissing = false;
-		hasLoggedStreamingLevelLoadTimeout = false;
-	}
+		hasLoggedProcessedPersistentLevel = false;
 
-	SDK::ULevelStreaming* levelStreaming = SDK::UGameplayStatics::GetStreamingLevel(world, streamingLobbyLevelFName);
-	if (levelStreaming == nullptr)
-	{
-		/* Logged once per lobby, GetStreamingLevel() can return nothing while the level is still being registered. */
-		if (hasLoggedStreamingLevelMissing == false && GetTickCount64() - firstAttemptTick >= streamingLevelLookupTimeoutMs)
+		for (StreamingLevelState& state : streamingLevelStates)
 		{
-			wprintf(L"[DBDLobbyStreamer] Streaming level \"%ls\" wasn't found after %llu s\n",
-				streamingLobbyLevelName.c_str(), static_cast<unsigned long long>(streamingLevelLookupTimeoutMs / 1000));
-			hasLoggedStreamingLevelMissing = true;
+			state.hasLoggedStreamingLevelLoaded = false;
+			state.hasLoggedStreamingLevelMissing = false;
+			state.hasLoggedStreamingLevelLoadTimeout = false;
+			state.hasLoggedSetShouldBeLoaded = false;
+			state.hasLoggedSetShouldBeVisible = false;
 		}
-		return;
 	}
 
-	if (levelStreaming->IsLevelLoaded() == false && hasRequestedLevelLoaded == false)
+	for (size_t i = 0; i < streamingLobbyLevelNames.size(); i++)
 	{
-		levelStreaming->SetShouldBeLoaded(true);
-		printf("[DBDLobbyStreamer] levelStreaming->SetShouldBeLoaded(true)\n");
-		hasRequestedLevelLoaded = true;
-	}
+		const std::wstring& levelName = streamingLobbyLevelNames[i];
+		StreamingLevelState& state = streamingLevelStates[i];
 
-	if (levelStreaming->IsLevelVisible() == false && hasRequestedLevelVisible == false)
-	{
-		levelStreaming->SetShouldBeVisible(true);
-		printf("[DBDLobbyStreamer] levelStreaming->SetShouldBeVisible(true)\n");
-		hasRequestedLevelVisible = true;
-	}
-
-	if (levelStreaming->IsLevelLoaded() == false || levelStreaming->IsLevelVisible() == false)
-	{
-		/* Logged once per lobby, loading takes a few updates after SetShouldBeLoaded(true). */
-		if (hasLoggedStreamingLevelLoadTimeout == false && GetTickCount64() - firstAttemptTick >= streamingLevelLoadTimeoutMs)
+		if (state.hasLevelFName == false)
 		{
-			wprintf(L"[DBDLobbyStreamer] Streaming level \"%ls\" wasn't loaded and visible after %llu s\n",
-				streamingLobbyLevelName.c_str(), static_cast<unsigned long long>(streamingLevelLoadTimeoutMs / 1000));
-			hasLoggedStreamingLevelLoadTimeout = true;
+			state.levelFName = SDK::UKismetStringLibrary::Conv_StringToName(SDK::FString(levelName.c_str()));
+			state.hasLevelFName = true;
 		}
-		return;
-	}
 
-	processedPersistentLevel = world->PersistentLevel;
-	wprintf(L"[DBDLobbyStreamer] Streaming lobby \"%ls\" is loaded and visible\n", streamingLobbyLevelName.c_str());
-	printf("[DBDLobbyStreamer] processedPersistentLevel = %s\n", processedPersistentLevel->GetFullName().c_str());
+		SDK::ULevelStreaming* levelStreaming = SDK::UGameplayStatics::GetStreamingLevel(world, state.levelFName);
+		if (levelStreaming == nullptr)
+		{
+			/* Logged once per lobby, GetStreamingLevel() can return nothing while the level is still being registered. */
+			if (state.hasLoggedStreamingLevelMissing == false && GetTickCount64() - firstAttemptTick >= streamingLevelLookupTimeoutMs)
+			{
+				wprintf(L"[DBDLobbyStreamer] Streaming level \"%ls\" wasn't found after %llu s\n",
+					levelName.c_str(), static_cast<unsigned long long>(streamingLevelLookupTimeoutMs / 1000));
+				state.hasLoggedStreamingLevelMissing = true;
+			}
+			continue;
+		}
+
+		/*
+			Network clients can reset the lobby's streaming flags after the map has loaded, so keep requesting each level
+			every update until it stays loaded and visible instead of relying on a single call during map load.
+		*/
+		if (levelStreaming->IsLevelLoaded() == false || levelStreaming->ShouldBeLoaded() == false)
+		{
+			levelStreaming->SetShouldBeLoaded(true);
+			if (state.hasLoggedSetShouldBeLoaded == false)
+			{
+				printf("[DBDLobbyStreamer] levelStreaming->SetShouldBeLoaded(true) for \"%s\"\n", Utilities::String::ToString(levelName).c_str());
+				state.hasLoggedSetShouldBeLoaded = true;
+			}
+		}
+
+		if (levelStreaming->IsLevelVisible() == false)
+		{
+			levelStreaming->SetShouldBeVisible(true);
+			if (state.hasLoggedSetShouldBeVisible == false)
+			{
+				printf("[DBDLobbyStreamer] levelStreaming->SetShouldBeVisible(true) for \"%s\"\n", Utilities::String::ToString(levelName).c_str());
+				state.hasLoggedSetShouldBeVisible = true;
+			}
+		}
+
+		if (levelStreaming->IsLevelLoaded() == false || levelStreaming->IsLevelVisible() == false)
+		{
+			/* Logged once per lobby, loading takes a few updates after SetShouldBeLoaded(true). */
+			if (state.hasLoggedStreamingLevelLoadTimeout == false && GetTickCount64() - firstAttemptTick >= streamingLevelLoadTimeoutMs)
+			{
+				wprintf(L"[DBDLobbyStreamer] Streaming level \"%ls\" wasn't loaded and visible after %llu s\n",
+					levelName.c_str(), static_cast<unsigned long long>(streamingLevelLoadTimeoutMs / 1000));
+				state.hasLoggedStreamingLevelLoadTimeout = true;
+			}
+			continue;
+		}
+
+		if (state.hasLoggedStreamingLevelLoaded == false)
+		{
+			state.hasLoggedStreamingLevelLoaded = true;
+			wprintf(L"[DBDLobbyStreamer] Streaming lobby \"%ls\" is loaded and visible\n", levelName.c_str());
+
+			if (hasLoggedProcessedPersistentLevel == false)
+			{
+				hasLoggedProcessedPersistentLevel = true;
+				printf("[DBDLobbyStreamer] processedPersistentLevel = %s\n", world->PersistentLevel->GetFullName().c_str());
+			}
+		}
+	}
 }
 
 
